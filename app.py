@@ -4,6 +4,8 @@ import plotly.graph_objects as go
 import streamlit as st
 import statsmodels.api as sm
 from statsmodels.tsa.stattools import coint
+from pathlib import Path
+import time
 
 st.set_page_config(
     page_title="Coffee & Currency Dashboard",
@@ -11,24 +13,52 @@ st.set_page_config(
     layout="wide"
 )
 
-@st.cache_data
+TICKERS = {
+    "Arabica": "KC=F",
+    "USD_BRL": "BRL=X",
+    "USD_VND": "VND=X",
+    "DXY":     "DX-Y.NYB",
+}
+BACKUP_CSV = Path(__file__).parent / "data" / "prices.csv"
+
+
+def fetch_close(ticker, start, attempts=3):
+    """Download one ticker's closing prices. Returns an empty Series if Yahoo sends nothing."""
+    for attempt in range(attempts):
+        try:
+            df = yf.download(ticker, start=start, auto_adjust=False,
+                             progress=False, threads=False)
+            if df is not None and not df.empty:
+                close = df["Close"]
+                # Newer yfinance returns a one-column DataFrame; older returns a Series
+                if isinstance(close, pd.DataFrame):
+                    close = close.iloc[:, 0]
+                close.index = pd.to_datetime(close.index).tz_localize(None)
+                return close.dropna()
+        except Exception:
+            pass
+        time.sleep(2 * (attempt + 1))
+    return pd.Series(dtype=float)
+
+
+@st.cache_data(ttl=3600, show_spinner="Loading market data...")
 def load_data(start_date="2020-01-01"):
-    kc = yf.download("KC=F", start=start_date, auto_adjust=False)
-    kc.columns = kc.columns.droplevel(1)
-    brl = yf.download("BRL=X", start=start_date, auto_adjust=False, progress=False)
-    brl.columns = brl.columns.droplevel(1)
-    vnd = yf.download("VND=X", start=start_date, auto_adjust=False, progress=False)
-    vnd.columns = vnd.columns.droplevel(1)
-    dxy = yf.download("DX-Y.NYB", start=start_date, auto_adjust=False, progress=False)
-    dxy.columns = dxy.columns.droplevel(1)
-    prices = pd.DataFrame({
-        "Arabica": kc["Close"],
-        "USD_BRL": brl["Close"],
-        "USD_VND": vnd["Close"],
-        "DXY":     dxy["Close"],
-    }).ffill().dropna()
+    start = pd.to_datetime(start_date)
+    series = {name: fetch_close(tkr, start) for name, tkr in TICKERS.items()}
+    source = "live"
+
+    # If any ticker failed, fall back to the saved copy in the repo
+    if any(s.empty for s in series.values()):
+        if not BACKUP_CSV.exists():
+            return pd.DataFrame(), pd.DataFrame(), "none"
+        backup = pd.read_csv(BACKUP_CSV, index_col=0, parse_dates=True)
+        series = {name: backup[name] for name in TICKERS}
+        source = "backup"
+
+    prices = pd.DataFrame(series).sort_index().ffill().dropna()
+    prices = prices[prices.index >= start]
     returns = prices.pct_change().dropna()
-    return prices, returns
+    return prices, returns, source
 
 def chart_layout(**kwargs):
     defaults = dict(
@@ -68,7 +98,17 @@ window = st.sidebar.slider("Correlation window (days)", min_value=20, max_value=
 st.sidebar.markdown("---")
 st.sidebar.caption("Data: Yahoo Finance · KC=F, BRL=X, VND=X, DX-Y.NYB")
 
-prices, returns = load_data(start_date)
+prices, returns, data_source = load_data(start_date)
+
+if prices.empty or len(prices) < 300:
+    st.title("☕ Coffee Price & Currency Dashboard")
+    st.error("Market data couldn't be loaded from Yahoo Finance right now. Please refresh in a few minutes, "
+             "or pick an earlier start date (the analysis needs at least ~300 trading days).")
+    st.stop()
+
+if data_source == "backup":
+    st.sidebar.info(f"Live data unavailable, showing saved data up to {prices.index[-1]:%d %b %Y}.")
+
 rolling_corr = returns["Arabica"].rolling(window).corr(returns["USD_BRL"])
 
 # --- Header ---
